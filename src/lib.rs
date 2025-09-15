@@ -1,7 +1,7 @@
 //! TCP as per https://www.ietf.org/rfc/rfc793.txt
 
 #![cfg_attr(not(any(test, feature = "std")), no_std)]
-#![feature(default_free_fn, duration_constants, let_else, drain_filter)]
+#![feature(duration_constants)]
 #![allow(dead_code, unreachable_code)]
 #![deny(unused_must_use, unconditional_recursion)]
 #![forbid(unsafe_code)]
