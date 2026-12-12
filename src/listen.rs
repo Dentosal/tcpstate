@@ -72,10 +72,10 @@ impl<U: UserData> ListenSocket<U> {
     }
 
     /// Accept a new connection from the backlog
-    pub fn call_accept(
-        &mut self,
-        make_user_data: fn(&ListenSocket<U>) -> U,
-    ) -> Result<(U::Addr, Connection<U>), Error> {
+    pub fn call_accept<F>(&mut self, make_user_data: F) -> Result<(U::Addr, Connection<U>), Error>
+    where
+        F: FnOnce(&ListenSocket<U>) -> U,
+    {
         log::trace!("call_accept");
 
         if !self.open {

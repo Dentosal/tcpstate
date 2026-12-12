@@ -1,5 +1,4 @@
 #![deny(unused_must_use)]
-#![feature(let_else)]
 
 #[macro_use]
 mod common;

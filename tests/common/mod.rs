@@ -10,8 +10,6 @@ pub mod sim_net;
 pub mod socket;
 pub mod socket_manual;
 
-pub use self::macros::*;
-
 thread_local! {
     static COLOR: &'static str = self::color::next();
 }

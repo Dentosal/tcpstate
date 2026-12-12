@@ -1,7 +1,6 @@
 //! TCP as per https://www.ietf.org/rfc/rfc793.txt
 
 #![cfg_attr(not(any(test, feature = "std")), no_std)]
-#![feature(duration_constants)]
 #![allow(dead_code, unreachable_code)]
 #![deny(unused_must_use, unconditional_recursion)]
 #![forbid(unsafe_code)]
@@ -178,10 +177,10 @@ impl<U: UserData> Socket<U> {
         Ok(())
     }
 
-    pub fn call_accept(
-        &mut self,
-        make_user_data: fn(&ListenSocket<U>) -> U,
-    ) -> Result<(U::Addr, Connection<U>), Error> {
+    pub fn call_accept<F>(&mut self, make_user_data: F) -> Result<(U::Addr, Connection<U>), Error>
+    where
+        F: FnOnce(&ListenSocket<U>) -> U,
+    {
         match &mut self.inner {
             SocketInner::SwapTemp => unreachable!(),
             SocketInner::Closed(_) => Err(Error::Closed),

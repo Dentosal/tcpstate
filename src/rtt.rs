@@ -30,15 +30,15 @@ impl Timings {
             self.srtt = (7 * self.srtt + rtt) / 8;
             let clock_granularity = Duration::ZERO; // TODO
             self.rto = (self.srtt + (4 * self.rtt_var).max(clock_granularity))
-                .min(Duration::SECOND)
-                .max(MAX_RTO);
+                .max(Duration::new(1, 0))
+                .min(MAX_RTO);
         }
     }
 }
 impl Default for Timings {
     fn default() -> Self {
         Self {
-            rto: Duration::SECOND,
+            rto: Duration::new(1, 0),
             srtt: Duration::ZERO,
             rtt_var: Duration::ZERO,
         }
