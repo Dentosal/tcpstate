@@ -58,16 +58,9 @@ impl<U: UserData> ListenSocket<U> {
             log::trace!("Listen socket closed, sending RST to all queued connections");
         }
         for (addr, seg) in self.queue.drain(..) {
-            self.user_data.send(
-                addr,
-                SegmentMeta {
-                    seqn: seg.ackn,
-                    ackn: SeqN::ZERO,
-                    window: 0,
-                    flags: SegmentFlags::RST,
-                    data: Vec::new(),
-                },
-            );
+            if let Some(rst) = response_to_closed(seg) {
+                self.user_data.send(addr, rst);
+            }
         }
     }
 
@@ -107,18 +100,11 @@ impl<U: UserData> ListenSocket<U> {
             if self.open {
                 log::trace!("Listen socket received ACK, responding with RST");
             } else {
-                log::trace!("Listen socket iu closed, responding with RST");
+                log::trace!("Listen socket is closed, responding with RST");
             }
-            self.user_data.send(
-                addr,
-                SegmentMeta {
-                    seqn: seg.ackn,
-                    ackn: SeqN::ZERO,
-                    window: 0,
-                    flags: SegmentFlags::RST,
-                    data: Vec::new(),
-                },
-            );
+            if let Some(rst) = response_to_closed(seg) {
+                self.user_data.send(addr, rst);
+            }
             return;
         }
 
@@ -127,20 +113,22 @@ impl<U: UserData> ListenSocket<U> {
             return;
         }
 
-        let queue_full = self.queue.len() >= self.backlog;
+        // A retransmitted SYN for a connection that is still waiting in the backlog
+        if let Some(queued) = self.queue.iter_mut().find(|(a, _)| *a == addr) {
+            if queued.1.seqn == seg.seqn {
+                log::trace!("Duplicate SYN for a queued connection, dropping");
+            } else {
+                log::trace!("New SYN from a queued address, replacing the old one");
+                queued.1 = seg;
+            }
+            return;
+        }
 
-        if queue_full {
-            log::debug!("Listen backlog full, dropping incoming connection");
-            self.user_data.send(
-                addr,
-                SegmentMeta {
-                    seqn: seg.ackn.wrapping_add(1),
-                    ackn: SeqN::ZERO,
-                    window: 0,
-                    flags: SegmentFlags::ACK | SegmentFlags::RST,
-                    data: Vec::new(),
-                },
-            );
+        if self.queue.len() >= self.backlog {
+            log::debug!("Listen backlog full, refusing incoming connection");
+            if let Some(rst) = response_to_closed(seg) {
+                self.user_data.send(addr, rst);
+            }
             return;
         }
 
@@ -148,7 +136,7 @@ impl<U: UserData> ListenSocket<U> {
 
         // Awake an arbitrarily selected single listener
         if let Some((_, cookie)) = self.events.suspended.iter().next().copied() {
-            log::trace!("Awaking pending close call call {:?}", cookie);
+            log::trace!("Awaking pending accept call {:?}", cookie);
             self.events.suspended.remove(&((), cookie));
             self.user_data.event(cookie, Ok(()));
         };

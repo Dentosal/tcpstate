@@ -33,12 +33,8 @@ fn tcp_seqn_wrap_around() {
 
         client.call(|socket| socket.call_shutdown()).expect("Error");
 
-        let mut buffer = [0; 1024];
-        let n = client
-            .call_ret(|socket| socket.call_recv(&mut buffer))
-            .expect("Recv");
-
-        assert_eq!(data, &buffer[..n]);
+        let received = client.recv_to_end().expect("Recv");
+        assert_eq!(data, received);
 
         client.call(|socket| socket.call_close()).expect("Error");
 

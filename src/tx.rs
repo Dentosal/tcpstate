@@ -17,6 +17,8 @@ pub struct TxBuffer {
     pub next: SeqN,
     pub init_seqn: SeqN,
     pub window: u16,
+    /// FIN has been sent (it may still need retransmitting)
+    pub fin_sent: bool,
     /// Last sent (seqn, ackn, window) tuple, to make sure we wont send duplicates without reason
     pub last_sent: Option<(SeqN, SeqN, u16)>,
 }
@@ -37,16 +39,16 @@ impl TxBuffer {
     /// Number of bytes available in unack window
     pub fn space_available(&self) -> u32 {
         let end = self.unack.wrapping_add(self.window as u32);
-        end.raw().wrapping_sub(self.next.raw())
+        if self.next.lt(end) {
+            end.raw().wrapping_sub(self.next.raw())
+        } else {
+            // Window is full, or the peer has shrunk it below what is already in flight
+            0
+        }
     }
 
-    /// This is the ACK we are waiting for
-    pub fn is_curr_ack(&self, ackn: SeqN) -> bool {
-        self.unack == ackn
-    }
-
-    /// This ACK packet for packet we sent, but not the next unack one
-    pub fn is_non_ordered_ack(&self, ackn: SeqN) -> bool {
+    /// ACK acknowledges something new that we have sent: SND.UNA < SEG.ACK =< SND.NXT
+    pub fn is_acceptable_ack(&self, ackn: SeqN) -> bool {
         ackn != self.unack && ackn.in_range_inclusive(self.unack, self.next)
     }
 
@@ -72,6 +74,7 @@ impl Default for TxBuffer {
             next: SeqN::ZERO,
             init_seqn: SeqN::ZERO,
             window: 0,
+            fin_sent: false,
             last_sent: None,
         }
     }

@@ -24,18 +24,9 @@ fn tcp_echo_server() {
 
         let cc = client.clone();
         let collector = std::thread::spawn(move || {
-            let mut buffer = [0; 1024];
-            let n = cc
-                .call_ret(|socket| socket.call_recv(&mut buffer))
-                .expect("Recv");
-
-            let mut i = 0;
-            for r in 0..20 {
-                let b = format!("<{}>", r);
-                assert!(i + b.len() <= n);
-                assert_eq!(b.as_bytes(), &buffer[i..i + b.len()]);
-                i += b.len();
-            }
+            let received = cc.recv_to_end().expect("Recv");
+            let expected: String = (0..20).map(|r| format!("<{}>", r)).collect();
+            assert_eq!(String::from_utf8_lossy(&received), expected);
         });
 
         for r in 0..20 {

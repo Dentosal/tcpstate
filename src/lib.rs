@@ -40,19 +40,21 @@ pub fn response_to_closed(seg: SegmentMeta) -> Option<SegmentMeta> {
     if seg.flags.contains(SegmentFlags::RST) {
         None
     } else if seg.flags.contains(SegmentFlags::ACK) {
-        Some(SegmentMeta {
-            seqn: SeqN::ZERO,
-            ackn: seg.seqn.wrapping_add(seg.data.len().try_into().unwrap()),
-            window: 0,
-            flags: SegmentFlags::RST | SegmentFlags::ACK,
-            data: Vec::new(),
-        })
-    } else {
+        // <SEQ=SEG.ACK><CTL=RST>
         Some(SegmentMeta {
             seqn: seg.ackn,
             ackn: SeqN::ZERO,
             window: 0,
             flags: SegmentFlags::RST,
+            data: Vec::new(),
+        })
+    } else {
+        // <SEQ=0><ACK=SEG.SEQ+SEG.LEN><CTL=RST,ACK>
+        Some(SegmentMeta {
+            seqn: SeqN::ZERO,
+            ackn: seg.seqn_after(),
+            window: 0,
+            flags: SegmentFlags::RST | SegmentFlags::ACK,
             data: Vec::new(),
         })
     }
@@ -172,8 +174,10 @@ impl<U: UserData> Socket<U> {
 
         // Do some swapping so that we don't need Copy property for UserData
         let inner = core::mem::replace(&mut self.inner, SocketInner::SwapTemp);
-        let SocketCommon { user_data, .. } = inner.extract_common();
-        self.inner = SocketInner::Listen(ListenSocket::call_listen(backlog, user_data));
+        let SocketCommon { user_data, options } = inner.extract_common();
+        let mut listen = ListenSocket::call_listen(backlog, user_data);
+        listen.options = options;
+        self.inner = SocketInner::Listen(listen);
         Ok(())
     }
 
@@ -189,13 +193,23 @@ impl<U: UserData> Socket<U> {
         }
     }
 
+    /// Close a listen socket, returning to the Closed state
+    fn close_listen(&mut self) {
+        let inner = core::mem::replace(&mut self.inner, SocketInner::SwapTemp);
+        let SocketInner::Listen(mut listen) = inner else {
+            unreachable!()
+        };
+        listen.call_close();
+        self.inner = SocketInner::Closed(SocketInner::Listen(listen).extract_common());
+    }
+
     pub fn call_close(&mut self) -> Result<(), Error> {
         match &mut self.inner {
             SocketInner::SwapTemp => unreachable!(),
             SocketInner::Closed(_) => Err(Error::Closed),
             SocketInner::Connection(s) => s.call_close(),
-            SocketInner::Listen(s) => {
-                s.call_close();
+            SocketInner::Listen(_) => {
+                self.close_listen();
                 Ok(())
             }
         }
@@ -206,8 +220,8 @@ impl<U: UserData> Socket<U> {
             SocketInner::SwapTemp => unreachable!(),
             SocketInner::Closed(_) => Err(Error::Closed),
             SocketInner::Connection(s) => s.call_abort(),
-            SocketInner::Listen(s) => {
-                s.call_close();
+            SocketInner::Listen(_) => {
+                self.close_listen();
                 Ok(())
             }
         }

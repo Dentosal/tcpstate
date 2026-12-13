@@ -6,11 +6,9 @@
 #![deny(unused_must_use)]
 
 use core::time::Duration;
+use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
-use std::sync::{
-    atomic::{AtomicU64, Ordering},
-    Arc, Mutex,
-};
+use std::sync::{Arc, Mutex};
 
 use tcpstate::*;
 
@@ -18,19 +16,32 @@ use crate::sim_net::{Incoming, Packet};
 
 use super::sim_net::RemoteAddr;
 
-static NOW: AtomicU64 = AtomicU64::new(0);
+thread_local! {
+    /// Manual clock in milliseconds. Per thread, so parallel tests don't interfere.
+    static NOW: Cell<u64> = Cell::new(0);
+}
 
+/// Time that only moves when [`ManualInstant::advance`] is called
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ManualInstant(u64);
+impl ManualInstant {
+    pub fn advance(duration: Duration) {
+        NOW.with(|now| now.set(now.get() + duration.as_millis() as u64));
+    }
+}
 impl UserTime for ManualInstant {
     fn now() -> Self {
-        Self(NOW.fetch_add(1, Ordering::SeqCst) << 32)
+        Self(NOW.with(|now| now.get()))
     }
 
     fn add(&self, duration: Duration) -> Self {
         let m = duration.as_millis();
         assert!(m < u32::MAX as u128);
         Self(self.0 + m as u64)
+    }
+
+    fn duration_since(&self, earlier: Self) -> Duration {
+        Duration::from_millis(self.0.saturating_sub(earlier.0))
     }
 }
 
@@ -39,6 +50,8 @@ pub struct ManualHandler {
     pub local: RemoteAddr,
     queue: Arc<Mutex<VecDeque<Incoming>>>,
     event: Option<Result<(), Error>>,
+    /// Every cookie that has been triggered, in order
+    triggered: Vec<(Cookie, Result<(), Error>)>,
     pub next_seqn: u32,
 }
 impl ManualHandler {
@@ -47,6 +60,7 @@ impl ManualHandler {
             local: RemoteAddr::new(),
             queue: Arc::new(Mutex::new(VecDeque::new())),
             event: None,
+            triggered: Vec::new(),
             next_seqn: 10_000,
         }
     }
@@ -80,8 +94,9 @@ impl UserData for ManualHandler {
             }));
     }
 
-    fn event(&mut self, _: Cookie, result: Result<(), Error>) {
+    fn event(&mut self, cookie: Cookie, result: Result<(), Error>) {
         self.event = Some(result);
+        self.triggered.push((cookie, result));
     }
 
     /// Timer ignored
@@ -171,6 +186,12 @@ impl SocketCtx {
     pub fn consume_event(&self) -> Result<(), Error> {
         let mut s = self.socket.lock().unwrap();
         s.user_data_mut().event.take().expect("No event active")
+    }
+
+    /// All cookies triggered since the last call
+    pub fn take_triggered(&self) -> Vec<(Cookie, Result<(), Error>)> {
+        let mut s = self.socket.lock().unwrap();
+        core::mem::take(&mut s.user_data_mut().triggered)
     }
 
     pub fn call_close(&self) -> Result<(), Error> {

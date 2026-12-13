@@ -5,12 +5,14 @@ pub enum ChannelState {
     Open,
     /// End of data on this channel has been reached, indicated by a FIN packet.
     ///
-    /// On sending side, FIN is queued for sending and no more data will be accepted.
+    /// On sending side, FIN is queued for sending (after any buffered data)
+    /// and no more data will be accepted.
     ///
-    /// On receiving side, FIN has been ACK and no more data will be arriving,
-    /// but the buffer may still contain some data.
+    /// On receiving side, FIN has been received and ACK'd, but the user
+    /// hasn't read the end of the stream yet.
     Fin,
-    /// FIN has been ACK'd. No more data remains in the buffer.
+    /// Sending side: our FIN has been ACK'd.
+    /// Receiving side: the user has read the end of the stream, or called close.
     Closed,
 }
 
@@ -27,7 +29,8 @@ pub enum ConnectionState {
     Established {
         tx_state: ChannelState,
         rx_state: ChannelState,
-        /// User has waited for the connection to close
+        /// User has called close: the socket can't be used anymore,
+        /// and the connection is torn down in the background
         close_called: bool,
         /// We called close before receiving FIN, so we must enter TimeWait before closing
         close_active: bool,
@@ -118,8 +121,8 @@ impl ConnectionState {
         }
     }
 
-    /// Have we sent a FIN packet already?
-    pub fn fin_sent(self) -> bool {
+    /// Have we queued a FIN packet (it may not be sent yet)?
+    pub fn fin_queued(self) -> bool {
         debug_assert!(self != Self::Closed, "Why is this called in Closed state?");
         matches!(
             self,

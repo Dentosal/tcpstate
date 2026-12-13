@@ -193,4 +193,17 @@ impl SocketCtx {
             }
         }
     }
+
+    /// Receive until EOF
+    pub fn recv_to_end(&self) -> Result<Vec<u8>, Error> {
+        let mut result = Vec::new();
+        let mut buffer = [0; 1024];
+        loop {
+            let n = self.call_ret(|socket| socket.call_recv(&mut buffer))?;
+            if n == 0 {
+                return Ok(result);
+            }
+            result.extend_from_slice(&buffer[..n]);
+        }
+    }
 }

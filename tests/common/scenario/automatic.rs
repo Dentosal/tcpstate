@@ -77,16 +77,16 @@ pub fn echo_server() -> (sim_net::Network, sim_net::RemoteAddr, Sender<()>) {
                         .call_ret(|socket| socket.call_recv(&mut buffer))
                         .expect("Recv");
 
+                    if n == 0 {
+                        break; // EOF
+                    }
+
                     accepted
                         .call(move |socket| {
                             let data = buffer[..n].to_vec();
                             socket.call_send(data)
                         })
                         .expect("Send");
-
-                    if n < buffer.len() {
-                        break;
-                    }
                 }
 
                 accepted.call(|socket| socket.call_close()).expect("Send");

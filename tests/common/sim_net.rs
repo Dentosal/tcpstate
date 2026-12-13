@@ -167,7 +167,11 @@ impl Network {
             loop {
                 let (sched, addr) = if let Some((Reverse(deadline), addr)) = items.pop() {
                     match rx_schedule.recv_deadline(deadline) {
-                        Ok(sched) => sched,
+                        Ok(sched) => {
+                            // Not expired yet, keep it
+                            items.push((Reverse(deadline), addr));
+                            sched
+                        }
                         Err(RecvTimeoutError::Timeout) => {
                             let network = arc_inner.read().unwrap();
                             network

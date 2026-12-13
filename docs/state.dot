@@ -16,13 +16,13 @@ digraph A {
     SynReceived -> Established [label="ACK"]
 
     SynSent -> Established [label="SYN+ACK\n&rarr; ACK"]
-    SynSent -> Closed [label="close", style=dotted]
+    SynSent -> Closed [label="close,\nshutdown", style=dotted]
 
 
-    // s{0,1,2} = our FIN no/send/ack?
-    // f{0,2} = their FIN no/ack?
-    // c{?} = variant with close called
-    // w{?} = variant enters timewait
+    // s{0,1,2} = our FIN no/sent/ACK'd
+    // f{0,2} = their FIN no/received
+    // c = variant with close called
+    // w = variant that enters TimeWait (we sent FIN first)
     //
     // s0f0 = Established
 
@@ -43,11 +43,11 @@ digraph A {
         s2f0w [label="FinWait2", group=2]
         s2f0wc [label="FinWait2 (close)", group=2]
 
-        s1f2w [label="Simultaneous close", group=3]
-        s1f2wc [label="Simultaneous close (close)", group=3]
+        s1f2w [label="Closing", group=3]
+        s1f2wc [label="Closing (close)", group=3]
 
-        s2f2w [label="TimeWait", group=c]
-        s2f2wc [label="TimeWait (close)", group=c]
+        s2f2w [label="Wait for close call", group=c]
+        s2f2wc [label="TimeWait", group=c]
 	}
 
     {
@@ -66,6 +66,8 @@ digraph A {
     Established -> s1f0w [label="shutdown\n&rarr; FIN"]
     Established -> s1f0wc [label="close\n&rarr; FIN"]
     Established -> s0f2 [label="FIN\n&rarr; ACK"]
+    SynReceived -> s1f0w [label="shutdown\n&rarr; FIN"]
+    SynReceived -> s1f0wc [label="close\n&rarr; FIN"]
 
     s1f0w -> s1f2w [label="FIN\n&rarr; ACK"]
     s2f0w -> s2f2w [label="FIN\n&rarr; ACK"]
@@ -73,6 +75,7 @@ digraph A {
     s1f0w -> s2f0w [label="ACK"]
     s1f2w -> s2f2w [label="ACK"]
     s0f2 -> s1f2 [label="shutdown\n&rarr; FIN"]
+    s0f2 -> s1f2c [label="close\n&rarr; FIN"]
 
     s1f0w -> s1f0wc [label="close"]
     s1f2 -> s1f2c [label="close"]
@@ -87,8 +90,8 @@ digraph A {
     s1f0wc -> s2f0wc [label="ACK"]
     s1f2wc -> s2f2wc [label="ACK"]
 
-    s2f2w -> s2f2 [label="timeout"]
-    s2f2wc -> s2f2c [label="timeout"]
+    s2f0wc -> s2f2c [label="timeout (60 s)", style=dotted]
+    s2f2wc -> s2f2c [label="timeout (2 MSL)"]
 
     s2f2c -> Closed [tailport=e,headport=e]
 }

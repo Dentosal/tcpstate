@@ -7,7 +7,7 @@ use crate::{Cookie, Error, SegmentMeta};
 /// Implemented by the user of the library
 pub trait UserData {
     type Time: UserTime;
-    type Addr: Copy + Hash + Debug;
+    type Addr: Copy + Eq + Hash + Debug;
 
     /// Get a new sequence number
     fn new_seqn(&mut self) -> u32;
@@ -28,6 +28,10 @@ pub trait UserTime: Copy + Ord {
 
     #[must_use]
     fn add(&self, duration: Duration) -> Self;
+
+    /// Time elapsed since `earlier`, or zero if `earlier` is later than `self`.
+    /// Used for round-trip time measurement.
+    fn duration_since(&self, earlier: Self) -> Duration;
 }
 
 #[cfg(feature = "std")]
@@ -38,5 +42,9 @@ impl UserTime for std::time::Instant {
 
     fn add(&self, duration: Duration) -> Self {
         std::time::Instant::checked_add(&self, duration).unwrap()
+    }
+
+    fn duration_since(&self, earlier: Self) -> Duration {
+        self.saturating_duration_since(earlier)
     }
 }

@@ -13,18 +13,17 @@ fn tcp_open_close() {
     let (server, client, mut communicate) = scenario::manual::open_pair();
 
     // Close sockets
-    expect_continue!(client.call_close());
+    client.call_close().expect("close");
     communicate();
     assert_eq!(server.call_recv(&mut [0u8; 1]), Ok(0)); // Read EOF
-    communicate();
+    assert_eq!(
+        client.call_recv(&mut [0u8; 1]),
+        Err(Error::ConnectionClosing),
+        "closed socket can't be used"
+    );
 
-    expect_continue!(server.call_close());
+    server.call_close().expect("close");
     communicate();
-    assert_eq!(client.call_recv(&mut [0u8; 1]), Ok(0)); // Read EOF
-    communicate();
-
-    client.consume_event().expect("Error: event");
-    server.consume_event().expect("Error: event");
 
     assert_eq!(ConnectionState::TimeWait, client.state(), "client");
     assert_eq!(ConnectionState::Closed, server.state(), "server");
@@ -44,16 +43,9 @@ fn tcp_simulteneous_close() {
     let (server, client, mut communicate) = scenario::manual::open_pair();
 
     // Close sockets simulteneously
-    expect_continue!(server.call_close());
-    expect_continue!(client.call_close());
+    server.call_close().expect("close");
+    client.call_close().expect("close");
     communicate();
-
-    assert_eq!(client.call_recv(&mut [0u8; 1]), Ok(0), "client recv");
-    assert_eq!(server.call_recv(&mut [0u8; 1]), Ok(0), "server recv");
-    communicate();
-
-    server.consume_event().expect("Error: event");
-    client.consume_event().expect("Error: event");
 
     assert_eq!(ConnectionState::TimeWait, client.state(), "client");
     assert_eq!(ConnectionState::TimeWait, server.state(), "server");
@@ -109,7 +101,14 @@ fn tcp_syn_received_close() {
 
     let (_, server) = listen.accept().expect("Accept");
 
-    expect_continue!(server.call_close());
+    server.call_close().expect("close");
+    let _synack = server_handler.try_take();
+    let fin = server_handler.try_take();
+    assert!(
+        matches!(fin, Some(Incoming::Packet(ref p)) if p.seg.flags.contains(SegmentFlags::FIN)),
+        "SYN-ACK then FIN: {:?}",
+        fin
+    );
 }
 
 /// Call close before connection has been established, with sends queued
@@ -138,5 +137,7 @@ fn tcp_syn_received_close_queued_sends() {
     let (_, server) = listen.accept().expect("Accept");
 
     expect_continue!(server.call_send(vec![1, 2, 3, 4]));
-    expect_retry!(server.call_close());
+    // Doesn't wait for the queued data, which is sent before the FIN
+    server.call_close().expect("close");
+    assert_eq!(server.call_send(vec![5]), Err(Error::ConnectionClosing));
 }

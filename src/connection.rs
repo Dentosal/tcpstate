@@ -17,7 +17,15 @@ pub struct Connection<U: UserData> {
     pub(crate) tx: TxBuffer,
     pub(crate) rx: RxBuffer,
     pub(crate) timings: Timings,
-    pub(crate) exp_backoff: u64,
+    /// Duration the retransmit timer was last armed with
+    pub(crate) re_tx_timeout: Duration,
+    /// Time spent retransmitting (or probing) without the peer making progress
+    pub(crate) re_tx_elapsed: Duration,
+    /// Segment being timed for an RTT sample: (seqn after it, send time).
+    /// Cleared when anything is retransmitted (Karn's algorithm).
+    pub(crate) rtt_probe: Option<(SeqN, U::Time)>,
+    /// Window last advertised by the peer, for duplicate ACK detection
+    peer_window: u16,
     pub(crate) timers: Timers<U::Time>,
     events: Events<WaitUntil>,
     pub(crate) options: SocketOptions,
@@ -48,7 +56,10 @@ impl<U: UserData> Connection<U> {
             connection_state: ConnectionState::Closed,
             dup_ack_count: 0,
             congestation_window: INITIAL_WINDOW_SIZE,
-            exp_backoff: 1,
+            re_tx_timeout: Duration::ZERO,
+            re_tx_elapsed: Duration::ZERO,
+            rtt_probe: None,
+            peer_window: 0,
             rx: RxBuffer::default(),
             tx: TxBuffer::default(),
             timings: Timings::default(),
@@ -89,24 +100,22 @@ impl<U: UserData> Connection<U> {
         self.connection_state = state;
 
         // Triggers
-        if self.connection_state.output_buffer_guaranteed_clear() {
-            self.trigger_event(|w| w == WaitUntil::TxQueueEmpty, Ok(()));
-        }
-
         if let ConnectionState::Established {
-            tx_state, rx_state, ..
+            tx_state,
+            rx_state,
+            close_called,
+            ..
         } = self.connection_state
         {
             self.trigger_event(|w| w == WaitUntil::Established, Ok(()));
 
-            if tx_state == ChannelState::Closed {
-                self.trigger_event(|w| w == WaitUntil::TxClosed, Ok(()));
-            }
-            if rx_state == ChannelState::Closed {
-                self.trigger_event(|w| w == WaitUntil::RxClosed, Ok(()));
-            }
-            if tx_state == ChannelState::Closed && rx_state == ChannelState::Closed {
-                self.trigger_event(|w| w == WaitUntil::BothClosed, Ok(()));
+            // FIN-WAIT-2 after close: don't wait for the peer's FIN forever
+            if close_called
+                && tx_state == ChannelState::Closed
+                && rx_state != ChannelState::Closed
+                && self.timers.fin_wait_2.is_none()
+            {
+                self.set_timer_fin_wait_2(FIN_WAIT_2_TIMEOUT);
             }
         }
 
@@ -138,7 +147,10 @@ impl<U: UserData> Connection<U> {
         self.connection_state = ConnectionState::Closed;
         self.dup_ack_count = 0;
         self.congestation_window = INITIAL_WINDOW_SIZE;
-        self.exp_backoff = 1;
+        self.re_tx_timeout = Duration::ZERO;
+        self.re_tx_elapsed = Duration::ZERO;
+        self.rtt_probe = None;
+        self.peer_window = 0;
         self.rx = RxBuffer::default();
         self.tx = TxBuffer::default();
         self.timings = Timings::default();
@@ -146,28 +158,119 @@ impl<U: UserData> Connection<U> {
         self.trigger_event(|_| true, Err(Error::ConnectionClosing));
     }
 
-    fn reset(&mut self) {
+    /// Fail all pending calls with `error`, and move to Reset state
+    fn reset_with(&mut self, error: Error) {
         log::trace!(
-            "Reset: State {:?} => {:?}",
+            "Reset: State {:?} => {:?} ({:?})",
             self.connection_state,
-            ConnectionState::Reset
+            ConnectionState::Reset,
+            error
         );
+        self.trigger_event(|_| true, Err(error));
         self.clear();
         self.connection_state = ConnectionState::Reset;
     }
 
-    /// RFC793, page 26 and 68
+    /// Retransmission made no progress for too long: reset the connection
+    pub(crate) fn give_up(&mut self) {
+        if matches!(
+            self.connection_state,
+            ConnectionState::SynReceived | ConnectionState::Established { .. }
+        ) {
+            self.send_rst();
+        }
+        self.reset_with(Error::TimedOut);
+    }
+
+    fn send_rst(&mut self) {
+        self.user_data.send(
+            self.remote,
+            SegmentMeta {
+                seqn: self.tx.next,
+                ackn: SeqN::ZERO,
+                window: self.rx.curr_window(),
+                flags: SegmentFlags::RST,
+                data: Vec::new(),
+            },
+        );
+    }
+
+    /// Send an ACK for the current state, even if an identical one was sent already
+    fn send_bare_ack(&mut self) {
+        let window = self.rx.curr_window();
+        self.tx.last_sent = Some((self.tx.next, self.rx.ackd, window));
+        self.user_data.send(
+            self.remote,
+            SegmentMeta {
+                seqn: self.tx.next,
+                ackn: self.rx.ackd,
+                window,
+                flags: SegmentFlags::ACK,
+                data: Vec::new(),
+            },
+        );
+    }
+
+    /// Zero window probe. Uses an already ACK'd sequence number,
+    /// which the peer must reject by replying with an ACK containing
+    /// its current window.
+    pub(crate) fn send_window_probe(&mut self) {
+        self.user_data.send(
+            self.remote,
+            SegmentMeta {
+                seqn: self.tx.next.wrapping_sub(1),
+                ackn: self.rx.ackd,
+                window: self.rx.curr_window(),
+                flags: SegmentFlags::ACK,
+                data: Vec::new(),
+            },
+        );
+    }
+
+    /// Data (or FIN) is queued but not yet sent
+    pub(crate) fn has_unsent_data(&self) -> bool {
+        self.tx.tx.available_bytes() > 0 || (self.tx.tx.fin() && !self.tx.fin_sent)
+    }
+
+    /// Record a sent segment for retransmission, and time it if nothing is being timed
+    fn on_send(&mut self, seg: SegmentMeta) {
+        if seg.seq_size() != 0 && self.rtt_probe.is_none() {
+            self.rtt_probe = Some((seg.seqn_after(), U::Time::now()));
+        }
+        self.tx.on_send(seg);
+    }
+
+    /// Take an RTT sample if `ackn` covers the timed segment
+    fn rtt_on_ack(&mut self, ackn: SeqN) {
+        if let Some((end, sent)) = self.rtt_probe {
+            if end.lte(ackn) {
+                self.rtt_probe = None;
+                let rtt = U::Time::now().duration_since(sent);
+                self.timings.update_rtt(rtt);
+            }
+        }
+    }
+
+    /// Resend the oldest unacknowledged segment
+    pub(crate) fn retransmit_head(&mut self) {
+        if let Some(seg) = self.tx.re_tx.front() {
+            log::trace!("Resending {:?}", seg);
+            let seg = seg.clone();
+            // Karn: an ACK can't tell which copy it is for, so don't time it
+            self.rtt_probe = None;
+            self.user_data.send(self.remote, seg);
+        }
+    }
+
+    /// RFC793, page 26 and 69
     fn check_segment_seq_ok(&self, seg: &SegmentMeta) -> bool {
+        let len = seg.seq_size();
         if self.rx.curr_window() == 0 {
-            seg.seq_size() == 0 && seg.seqn == self.rx.ackd
-        } else {
+            len == 0 && seg.seqn == self.rx.ackd
+        } else if len == 0 {
             self.rx.in_window(seg.seqn)
-                && if seg.seq_size() == 0 {
-                    true
-                } else {
-                    self.rx
-                        .in_window(seg.seqn.wrapping_add(seg.seq_size() as u32).wrapping_sub(1))
-                }
+        } else {
+            self.rx.in_window(seg.seqn) || self.rx.in_window(seg.last_seqn())
         }
     }
 
@@ -225,7 +328,7 @@ impl<U: UserData> Connection<U> {
                 data: Vec::new(),
             };
             self.user_data.send(self.remote, seg.clone());
-            self.tx.on_send(seg);
+            self.on_send(seg);
             self.set_timer_re_tx(self.timings.rto);
             self.events.return_continue_after(WaitUntil::Established)
         } else {
@@ -242,21 +345,34 @@ impl<U: UserData> Connection<U> {
             log::trace!("call_send {:?}", input_data);
         }
         log::trace!("state: {:?}", self.connection_state);
-        assert!(!input_data.is_empty());
         match self.connection_state {
             ConnectionState::Reset => Err(Error::ConnectionReset),
             ConnectionState::Closed | ConnectionState::Listen => Err(Error::NotConnected),
             ConnectionState::TimeWait => Err(Error::ConnectionClosing),
             ConnectionState::SynSent | ConnectionState::SynReceived => {
-                let len = input_data.len() as u32;
+                if self.tx.tx.fin() {
+                    return Err(Error::ConnectionClosing);
+                }
+                if input_data.is_empty() {
+                    return Ok(());
+                }
                 self.tx.tx.write_bytes(input_data);
                 log::trace!("send: buffered");
-                self.events.return_continue_after(WaitUntil::Acknowledged {
-                    seqn: self.tx.next.wrapping_add(len),
-                })
+                // Completes when everything buffered so far has been ACK'd
+                let end = self
+                    .tx
+                    .next
+                    .wrapping_add(self.tx.tx.available_bytes() as u32);
+                self.events
+                    .return_continue_after(WaitUntil::Acknowledged { seqn: end })
             }
             ConnectionState::Established { tx_state, .. } => {
-                debug_assert!(tx_state == ChannelState::Open);
+                if tx_state != ChannelState::Open {
+                    return Err(Error::ConnectionClosing);
+                }
+                if input_data.is_empty() {
+                    return Ok(());
+                }
                 self.tx.tx.write_bytes(input_data);
                 log::trace!("send: buffered hs={:?}", self.tx.unack_has_space());
                 // TODO: sub MAX_SEGMENT_SIZE segment header
@@ -267,6 +383,9 @@ impl<U: UserData> Connection<U> {
                         || (avail > 0 && self.options.nagle_delay == Duration::ZERO))
                 {
                     self.send_ack();
+                } else if !self.tx.unack_has_space() && self.timers.re_tx.is_none() {
+                    // Zero window: start the persist timer
+                    self.set_timer_re_tx(self.timings.rto);
                 }
                 Ok(())
             }
@@ -278,7 +397,8 @@ impl<U: UserData> Connection<U> {
         self.rx.available_bytes()
     }
 
-    /// Receive some data, if any available
+    /// Receive some data. Returns as soon as any data is available,
+    /// and at most `buffer.len()` bytes. Returns `Ok(0)` at end of stream.
     pub fn call_recv(&mut self, buffer: &mut [u8]) -> Result<usize, Error> {
         log::trace!("call_recv len={}", buffer.len());
         log::trace!("state: {:?}", self.connection_state);
@@ -291,6 +411,9 @@ impl<U: UserData> Connection<U> {
                 self.events.return_retry_after(WaitUntil::Established)
             }
             ConnectionState::Established {
+                close_called: true, ..
+            } => Err(Error::ConnectionClosing),
+            ConnectionState::Established {
                 rx_state,
                 tx_state,
                 close_called,
@@ -298,23 +421,19 @@ impl<U: UserData> Connection<U> {
             } => match rx_state {
                 ChannelState::Closed => Ok(0),
                 ChannelState::Open => {
-                    if self.rx.available_bytes() >= buffer.len() {
-                        // Move data to caller buffer
-                        let data = self.rx.read_bytes(buffer.len());
-                        buffer.copy_from_slice(&data);
-
-                        Ok(data.len())
-                    } else {
-                        log::debug!("Suspending read request until enough data is available");
-                        self.events.return_retry_after(WaitUntil::Recv {
-                            count: buffer.len() as u32,
-                        })
+                    if self.rx.available_bytes() == 0 {
+                        log::debug!("Suspending read request until data is available");
+                        return self.events.return_retry_after(WaitUntil::Recv);
                     }
+
+                    let data = self.rx.read_bytes(buffer.len());
+                    buffer[..data.len()].copy_from_slice(&data);
+                    self.maybe_send_window_update();
+                    Ok(data.len())
                 }
                 ChannelState::Fin => {
-                    // Return the rest of the data, or as mucb as we can fit into the buffer
+                    // Return the rest of the data, or as much as we can fit into the buffer
                     let data = self.rx.read_bytes(buffer.len());
-
                     buffer[..data.len()].copy_from_slice(&data);
 
                     if data.len() < buffer.len() {
@@ -332,168 +451,114 @@ impl<U: UserData> Connection<U> {
         }
     }
 
-    /// Closes the send channel, sending a FIN packet after the current data buffer
-    pub fn call_shutdown(&mut self) -> Result<(), Error> {
-        log::trace!("call_shutdown");
-        log::trace!("state: {:?}", self.connection_state);
-        match self.connection_state {
-            ConnectionState::Reset => Err(Error::ConnectionReset),
-            ConnectionState::Closed => Err(Error::NotConnected),
-            ConnectionState::TimeWait => Err(Error::ConnectionClosing),
-            ConnectionState::Listen | ConnectionState::SynSent => {
-                self.trigger_event(|_| true, Err(Error::ConnectionClosing));
-                self.clear();
-                Ok(())
-            }
-            ConnectionState::SynReceived => {
-                if self
-                    .events
-                    .any_suspended(|w| matches!(w, WaitUntil::Acknowledged { .. }))
-                {
-                    // Cannot send FIN yet, as some call_send are queued
-                    // TODO: we could continue when the buffer has data but no calls are queued
-                    log::trace!("Delaying shutdown until no more senders");
-                    return self.events.return_retry_after(WaitUntil::TxQueueEmpty);
-                }
-
-                self.tx.tx.mark_fin();
-                self.send_ack();
-
-                self.set_state(ConnectionState::Established {
-                    tx_state: ChannelState::Fin,
-                    rx_state: ChannelState::Open,
-                    close_called: false,
-                    close_active: true,
-                });
-
-                Ok(())
-            }
-            ConnectionState::Established {
-                tx_state,
-                rx_state,
-                close_called,
-                ..
-            } => match tx_state {
-                ChannelState::Closed | ChannelState::Fin => Err(Error::ConnectionClosing),
-                ChannelState::Open => {
-                    if self.tx.tx.available_bytes() != 0
-                        || self
-                            .events
-                            .any_suspended(|w| matches!(w, WaitUntil::Acknowledged { .. }))
-                    {
-                        // Cannot send FIN yet, as some call_send are queued
-                        // TODO: we could continue when the buffer has data but no calls are queued
-                        log::trace!("Delaying shutdown until no more senders");
-                        return self.events.return_retry_after(WaitUntil::TxQueueEmpty);
-                    }
-
-                    if rx_state == ChannelState::Open {
-                        self.set_state(ConnectionState::Established {
-                            tx_state,
-                            rx_state,
-                            close_called,
-                            close_active: true,
-                        })
-                    }
-                    self.tx.tx.mark_fin();
-                    self.send_ack();
-                    Ok(())
-                }
-            },
+    /// After the user has read data, tell the peer if the window has opened enough
+    /// (receiver-side silly window syndrome avoidance, RFC 1122 4.2.3.3)
+    fn maybe_send_window_update(&mut self) {
+        let advertised = self.tx.last_sent.map_or(0, |(_, _, w)| w);
+        let current = self.rx.curr_window();
+        let threshold = (MAX_SEGMENT_SIZE as u16).min(self.rx.window_size() / 2);
+        if current > advertised && current - advertised >= threshold {
+            log::trace!("Window update {} => {}", advertised, current);
+            self.send_ack();
         }
     }
 
-    /// Request closing the socket.
+    /// Closes the send channel: FIN is sent after all queued data.
+    /// Like POSIX `shutdown(SHUT_WR)`, doesn't wait for anything.
+    pub fn call_shutdown(&mut self) -> Result<(), Error> {
+        log::trace!("call_shutdown");
+        log::trace!("state: {:?}", self.connection_state);
+        let (rx_state, close_active) = match self.connection_state {
+            ConnectionState::Reset => return Err(Error::ConnectionReset),
+            ConnectionState::Closed => return Err(Error::NotConnected),
+            ConnectionState::TimeWait => return Err(Error::ConnectionClosing),
+            ConnectionState::Listen | ConnectionState::SynSent => {
+                self.clear();
+                return Ok(());
+            }
+            ConnectionState::SynReceived => (ChannelState::Open, false),
+            ConnectionState::Established {
+                tx_state: ChannelState::Open,
+                rx_state,
+                close_called: false,
+                close_active,
+            } => (rx_state, close_active),
+            ConnectionState::Established { .. } => return Err(Error::ConnectionClosing),
+        };
+
+        self.tx.tx.mark_fin();
+        self.set_state(ConnectionState::Established {
+            tx_state: ChannelState::Fin,
+            rx_state,
+            close_called: false,
+            // We sent FIN first, so we'll have to wait in TimeWait
+            close_active: close_active || rx_state == ChannelState::Open,
+        });
+        self.send_ack();
+        Ok(())
+    }
+
+    /// Close the socket, like POSIX `close` without `SO_LINGER`: returns immediately,
+    /// and the connection is closed gracefully in the background.
+    /// The socket can no longer be used, but must still be given segments and
+    /// timer ticks until its state is `Closed`.
+    ///
+    /// Unread received data, or data received after this call, resets
+    /// the connection instead (RFC 2525 section 2.17).
     pub fn call_close(&mut self) -> Result<(), Error> {
         log::trace!("call_close");
         log::trace!("state: {:?}", self.connection_state);
-        match self.connection_state {
-            ConnectionState::Reset => Err(Error::ConnectionReset),
-            ConnectionState::Closed => Err(Error::NotConnected),
-            ConnectionState::TimeWait => Err(Error::ConnectionClosing),
+        let (tx_state, rx_state, close_active) = match self.connection_state {
+            ConnectionState::Reset => return Err(Error::ConnectionReset),
+            ConnectionState::Closed => return Err(Error::NotConnected),
+            ConnectionState::TimeWait => return Err(Error::ConnectionClosing),
             ConnectionState::Listen | ConnectionState::SynSent => {
-                self.trigger_event(
-                    |w| matches!(w, WaitUntil::Recv { .. }),
-                    Err(Error::ConnectionClosing),
-                );
                 self.clear();
-                Ok(())
+                return Ok(());
             }
-            ConnectionState::SynReceived => {
-                if self.tx.tx.available_bytes() != 0
-                    || self
-                        .events
-                        .any_suspended(|w| matches!(w, WaitUntil::Acknowledged { .. }))
-                {
-                    // Cannot close socket yet, as some items are queued
-                    log::trace!("Delaying close until no more senders");
-                    return self.events.return_retry_after(WaitUntil::TxQueueEmpty);
-                }
-
-                self.tx.tx.mark_fin();
-                self.send_ack();
-
-                self.set_state(ConnectionState::Established {
-                    tx_state: ChannelState::Fin,
-                    rx_state: ChannelState::Open,
-                    close_called: true,
-                    close_active: true,
-                });
-
-                self.events.return_continue_after(WaitUntil::BothClosed)
-            }
+            ConnectionState::SynReceived => (ChannelState::Open, ChannelState::Open, false),
+            ConnectionState::Established {
+                close_called: true, ..
+            } => return Err(Error::ConnectionClosing),
             ConnectionState::Established {
                 tx_state,
                 rx_state,
-                mut close_active,
+                close_active,
                 ..
-            } => {
-                if rx_state == ChannelState::Open {
-                    close_active = true;
-                }
+            } => (tx_state, rx_state, close_active),
+        };
 
-                if tx_state == ChannelState::Open {
-                    if self.tx.tx.available_bytes() != 0
-                        || self
-                            .events
-                            .any_suspended(|w| matches!(w, WaitUntil::Acknowledged { .. }))
-                    {
-                        // Cannot close socket yet, as some items are queued
-                        log::trace!("Delaying close until no more senders");
-                        return self.events.return_retry_after(WaitUntil::TxQueueEmpty);
-                    }
-
-                    self.tx.tx.mark_fin();
-                    self.send_ack();
-                }
-
-                let tx_state = self.connection_state.tx();
-                let rx_state = self.connection_state.rx();
-
-                self.set_state(ConnectionState::Established {
-                    tx_state,
-                    rx_state,
-                    close_called: true,
-                    close_active,
-                });
-
-                match tx_state {
-                    ChannelState::Open | ChannelState::Fin => {
-                        return self.events.return_continue_after(WaitUntil::BothClosed);
-                    }
-                    ChannelState::Closed => {}
-                }
-
-                match rx_state {
-                    ChannelState::Open | ChannelState::Fin => {
-                        return self.events.return_continue_after(WaitUntil::BothClosed);
-                    }
-                    ChannelState::Closed => {}
-                }
-
-                Ok(())
-            }
+        if self.rx.available_bytes() > 0 {
+            log::debug!("Closed with unread data, resetting the connection");
+            self.send_rst();
+            self.clear();
+            return Ok(());
         }
+
+        // Nobody can recv anymore
+        self.trigger_event(|w| w == WaitUntil::Recv, Err(Error::ConnectionClosing));
+
+        if tx_state == ChannelState::Open {
+            self.tx.tx.mark_fin();
+        }
+
+        self.set_state(ConnectionState::Established {
+            tx_state: tx_state.max(ChannelState::Fin),
+            // A received FIN no longer needs to be read by the user
+            rx_state: if rx_state == ChannelState::Fin {
+                ChannelState::Closed
+            } else {
+                rx_state
+            },
+            close_called: true,
+            close_active: close_active || rx_state == ChannelState::Open,
+        });
+
+        // Possibly already reduced to TimeWait or Closed
+        if matches!(self.connection_state, ConnectionState::Established { .. }) {
+            self.send_ack();
+        }
+        Ok(())
     }
 
     /// Request closing the socket
@@ -510,16 +575,7 @@ impl<U: UserData> Connection<U> {
                 Ok(())
             }
             ConnectionState::SynReceived | ConnectionState::Established { .. } => {
-                self.user_data.send(
-                    self.remote,
-                    SegmentMeta {
-                        seqn: self.tx.next,
-                        ackn: SeqN::ZERO,
-                        window: self.rx.curr_window(),
-                        flags: SegmentFlags::RST,
-                        data: Vec::new(),
-                    },
-                );
+                self.send_rst();
                 self.trigger_event(|_| true, Err(Error::ConnectionReset));
                 self.clear();
                 Ok(())
@@ -531,41 +587,44 @@ impl<U: UserData> Connection<U> {
         }
     }
 
-    /// Sends an ack packet, including any data form buffer if possible.
-    fn send_ack(&mut self) {
+    /// Sends an ACK, together with as much buffered data (and FIN) as the window allows.
+    pub(crate) fn send_ack(&mut self) {
+        loop {
+            self.send_one_segment();
+
+            let more = self.tx.space_available() > 0 && self.has_unsent_data();
+            if !more {
+                break;
+            }
+        }
+
+        // Data is blocked by a zero window: start the persist timer
+        if self.timers.re_tx.is_none() && self.has_unsent_data() {
+            self.set_timer_re_tx(self.timings.rto);
+        }
+    }
+
+    /// Sends a single ACK segment, including any data from buffer if possible.
+    fn send_one_segment(&mut self) {
         let limit = MAX_SEGMENT_SIZE.min(self.tx.space_available() as usize);
 
         let (tx_data, tx_fin) = if limit == 0 {
             (Vec::new(), false)
         } else {
-            let (tx_data, tx_fin) = self.tx.tx.read_bytes(limit);
-            if tx_data.is_empty()
-                && !self
-                    .events
-                    .any_suspended(|w| matches!(w, WaitUntil::Acknowledged { .. }))
-            {
-                self.trigger_event(|w| w == WaitUntil::TxQueueEmpty, Ok(()));
-            }
-            (tx_data, tx_fin)
+            self.tx.tx.read_bytes(limit)
         };
 
-        if self.connection_state.fin_sent() {
+        if self.tx.fin_sent {
             debug_assert!(tx_data.is_empty(), "Data must not be sent after FIN");
         }
 
-        let flags = if tx_fin && !self.connection_state.fin_sent() {
-            self.set_state(ConnectionState::Established {
-                tx_state: ChannelState::Fin,
-                rx_state: self.connection_state.rx(),
-                close_called: self.connection_state.close_called(),
-                close_active: self.connection_state.close_active(),
-            });
+        let flags = if tx_fin && !self.tx.fin_sent {
+            debug_assert_eq!(self.connection_state.tx(), ChannelState::Fin);
+            self.tx.fin_sent = true;
             SegmentFlags::FIN | SegmentFlags::ACK
         } else {
             SegmentFlags::ACK
         };
-
-        let needs_resend = flags.contains(SegmentFlags::FIN) || !tx_data.is_empty();
 
         let seg = SegmentMeta {
             seqn: self.tx.next,
@@ -580,10 +639,13 @@ impl<U: UserData> Connection<U> {
             return;
         }
 
-        self.tx.on_send(seg.clone());
+        let needs_resend = seg.seq_size() != 0;
+
+        self.on_send(seg.clone());
         self.user_data.send(self.remote, seg);
 
-        if needs_resend {
+        // Start the retransmit timer, unless it's already running for earlier segments
+        if needs_resend && self.tx.re_tx.len() == 1 {
             self.set_timer_re_tx(self.timings.rto);
         }
     }
@@ -607,16 +669,9 @@ impl<U: UserData> Connection<U> {
                 }
 
                 if seg.flags.contains(SegmentFlags::ACK) {
-                    self.user_data.send(
-                        self.remote,
-                        SegmentMeta {
-                            seqn: seg.ackn,
-                            ackn: SeqN::ZERO,
-                            window: 0,
-                            flags: SegmentFlags::RST,
-                            data: Vec::new(),
-                        },
-                    );
+                    if let Some(resp) = response_to_closed(seg) {
+                        self.user_data.send(self.remote, resp);
+                    }
                     return;
                 }
 
@@ -630,6 +685,7 @@ impl<U: UserData> Connection<U> {
                 // TODO: queue data, control if any available
                 assert!(seg.data.is_empty(), "TODO");
                 self.tx.window = seg.window;
+                self.peer_window = seg.window;
                 self.set_state(ConnectionState::SynReceived);
                 let seg = SegmentMeta {
                     seqn: self.tx.init_seqn,
@@ -640,60 +696,22 @@ impl<U: UserData> Connection<U> {
                 };
 
                 self.set_timer_re_tx(self.timings.rto);
-                self.tx.on_send(seg.clone());
+                self.on_send(seg.clone());
                 self.user_data.send(self.remote, seg);
             }
 
             ConnectionState::SynSent => {
-                if seg.flags.contains(SegmentFlags::ACK)
-                    && !seg.ackn.in_range_inclusive(self.tx.unack, self.tx.next)
-                {
-                    self.user_data.send(
-                        self.remote,
-                        SegmentMeta {
-                            seqn: seg.ackn,
-                            ackn: SeqN::ZERO,
-                            window: self.rx.curr_window(),
-                            flags: SegmentFlags::RST,
-                            data: Vec::new(),
-                        },
-                    );
-                    return;
-                }
+                let has_ack = seg.flags.contains(SegmentFlags::ACK);
 
-                if seg.flags.contains(SegmentFlags::RST) {
-                    self.reset();
-                    return;
-                }
-
-                if seg.flags.contains(SegmentFlags::SYN | SegmentFlags::ACK) {
-                    self.rx.init(seg.seqn);
-                    self.clear_re_tx_range(seg.ackn);
-                    self.tx.unack = seg.ackn;
-                    self.tx.window = seg.window;
-                    if self.tx.unack == self.tx.init_seqn.wrapping_add(1) {
-                        log::trace!("Our SYN has been SYN-ACK'd");
-                        self.set_state(ConnectionState::FULLY_OPEN);
-                        self.send_ack();
-                    } else {
-                        // TODO: cache out-of-order data packets
-                        log::trace!("Invalid SYN-ACK sequence number");
-                    }
-                }
-            }
-            ConnectionState::TimeWait
-            | ConnectionState::SynReceived
-            | ConnectionState::Established { .. } => {
-                if !self.check_segment_seq_ok(&seg) {
-                    log::trace!("Non-acceptable segment {:#?}\n{:?}", seg, self.rx);
+                if has_ack && !self.tx.is_acceptable_ack(seg.ackn) {
                     if !seg.flags.contains(SegmentFlags::RST) {
                         self.user_data.send(
                             self.remote,
                             SegmentMeta {
-                                seqn: self.tx.next,
-                                ackn: self.rx.ackd,
-                                window: self.rx.curr_window(),
-                                flags: SegmentFlags::ACK,
+                                seqn: seg.ackn,
+                                ackn: SeqN::ZERO,
+                                window: 0,
+                                flags: SegmentFlags::RST,
                                 data: Vec::new(),
                             },
                         );
@@ -701,214 +719,240 @@ impl<U: UserData> Connection<U> {
                     return;
                 }
 
-                self.tx.window = seg.window.min(self.congestation_window);
-
                 if seg.flags.contains(SegmentFlags::RST) {
-                    match self.connection_state {
-                        ConnectionState::SynReceived => {
-                            self.clear();
-                            self.set_state(ConnectionState::Listen);
-                        }
-                        ConnectionState::Established { .. } => {
-                            self.trigger_event(|_| true, Err(Error::ConnectionReset));
-                            self.clear();
-                            self.set_state(ConnectionState::Reset);
-                        }
-                        _ => unreachable!(),
+                    // RST is only valid here together with an acceptable ACK
+                    if has_ack {
+                        self.reset_with(Error::ConnectionReset);
                     }
                     return;
                 }
 
-                if seg.flags.contains(SegmentFlags::SYN) {
-                    log::warn!("Peer error: SYN");
+                if seg.flags.contains(SegmentFlags::SYN) && has_ack {
+                    self.rx.init(seg.seqn);
+                    self.rtt_on_ack(seg.ackn);
+                    self.clear_re_tx_range(seg.ackn);
+                    self.tx.unack = seg.ackn;
+                    self.tx.window = seg.window;
+                    self.peer_window = seg.window;
+                    self.re_tx_elapsed = Duration::ZERO;
+                    self.timers.re_tx = None;
+                    log::trace!("Our SYN has been SYN-ACK'd");
+                    self.set_state(ConnectionState::FULLY_OPEN);
+                    self.send_ack();
+                }
+                // TODO: simultaneous open (SYN without ACK)
+            }
+            ConnectionState::TimeWait
+            | ConnectionState::SynReceived
+            | ConnectionState::Established { .. } => {
+                self.on_segment_synchronized(seg);
+            }
+        }
+    }
 
-                    self.trigger_event(|_| true, Err(Error::ConnectionReset));
+    /// Segment processing in synchronized states.
+    /// RFC 793 page 69 onwards.
+    fn on_segment_synchronized(&mut self, seg: SegmentMeta) {
+        if !self.check_segment_seq_ok(&seg) {
+            log::trace!("Non-acceptable segment {:#?}\n{:?}", seg, self.rx);
+            if self.connection_state == ConnectionState::TimeWait
+                && seg.flags.contains(SegmentFlags::FIN)
+            {
+                // Retransmitted FIN: our ACK was lost. Restart the 2 MSL timeout.
+                self.set_timer_timewait(MAX_SEGMENT_LIFETIME * 2);
+            }
+            if !seg.flags.contains(SegmentFlags::RST) {
+                self.send_bare_ack();
+            }
+            return;
+        }
 
-                    // Error! Send reset, flush all queues
-                    self.user_data.send(
-                        self.remote,
-                        SegmentMeta {
-                            seqn: self.tx.next,
-                            ackn: SeqN::ZERO,
-                            window: self.rx.curr_window(),
-                            flags: SegmentFlags::RST,
-                            data: Vec::new(),
-                        },
-                    );
-
+        if seg.flags.contains(SegmentFlags::RST) {
+            match self.connection_state {
+                ConnectionState::SynReceived => {
                     self.clear();
-                    self.set_state(ConnectionState::Reset);
-                    return;
+                    self.set_state(ConnectionState::Listen);
                 }
+                ConnectionState::Established { .. } => {
+                    self.reset_with(Error::ConnectionReset);
+                }
+                ConnectionState::TimeWait => {
+                    self.clear();
+                }
+                _ => unreachable!(),
+            }
+            return;
+        }
 
-                let flags = seg.flags;
-                let is_non_ordered_ack = if seg.flags.contains(SegmentFlags::ACK) {
-                    self.tx.is_non_ordered_ack(seg.ackn)
+        if seg.flags.contains(SegmentFlags::SYN) {
+            log::warn!("Peer error: SYN");
+            // Error! Send reset, flush all queues
+            self.send_rst();
+            self.reset_with(Error::ConnectionReset);
+            return;
+        }
+
+        if !seg.flags.contains(SegmentFlags::ACK) {
+            log::trace!("Segment without ACK, dropping");
+            return;
+        }
+
+        if self.connection_state == ConnectionState::SynReceived {
+            if self.tx.is_acceptable_ack(seg.ackn) {
+                self.set_state(ConnectionState::FULLY_OPEN);
+            } else {
+                log::trace!("Unacceptable ACK in SynReceived, sending RST");
+                self.user_data.send(
+                    self.remote,
+                    SegmentMeta {
+                        seqn: seg.ackn,
+                        ackn: SeqN::ZERO,
+                        window: 0,
+                        flags: SegmentFlags::RST,
+                        data: Vec::new(),
+                    },
+                );
+                return;
+            }
+        }
+
+        // ACK processing
+        if seg.ackn.lt(self.tx.unack) {
+            log::trace!("Old duplicate ACK, ignoring the ACK field");
+        } else if !seg.ackn.in_range_inclusive(self.tx.unack, self.tx.next) {
+            log::warn!(
+                "ACK for data not yet sent {:?}",
+                (self.tx.unack, seg.ackn, self.tx.next)
+            );
+            self.send_bare_ack();
+            return;
+        } else {
+            if self.tx.unack != seg.ackn {
+                // New valid ACK
+                let acked = seg.ackn.raw().wrapping_sub(self.tx.unack.raw());
+
+                self.rtt_on_ack(seg.ackn);
+                self.dup_ack_count = 0;
+
+                // Window update subroutine
+                if self.congestation_window <= SLOW_START_TRESHOLD {
+                    self.congestation_window = self.congestation_window.saturating_mul(2);
                 } else {
-                    false
-                };
-
-                if seg.flags.contains(SegmentFlags::ACK) {
-                    if self.connection_state == ConnectionState::SynReceived
-                        && seg.ackn.in_range_inclusive(self.tx.unack, self.tx.next)
-                    {
-                        self.set_state(ConnectionState::FULLY_OPEN);
-                    }
-
-                    let ack_valid = seg.ackn.in_range_inclusive(self.tx.unack, self.tx.next);
-                    if !ack_valid {
-                        log::warn!(
-                            "Dropping invalid ACK {:?}",
-                            (self.tx.unack, seg.ackn, self.tx.next)
-                        );
-                        return;
-                    }
-
-                    if self.tx.unack != seg.ackn {
-                        // New valid ACK
-
-                        // Window update subroutine
-                        if self.dup_ack_count > 0 {
-                            self.congestation_window = SLOW_START_TRESHOLD;
-                        } else if self.congestation_window <= SLOW_START_TRESHOLD {
-                            self.congestation_window *= 2;
-                        } else {
-                            self.congestation_window += seg.data.len() as u16; // TODO: checked conversion
-                        }
-
-                        // End of window update
-                        self.tx.window = seg.window.min(self.congestation_window);
-
-                        // Signal that data is readable for any calls waiting for that
-                        let available = self.rx.available_bytes();
-                        self.trigger_event(
-                            |w| {
-                                if let WaitUntil::Recv { count } = w {
-                                    (count as usize) <= available
-                                } else {
-                                    false
-                                }
-                            },
-                            Ok(()),
-                        );
-
-                        self.clear_re_tx_range(seg.ackn);
-                        self.tx.unack = seg.ackn;
-                        self.exp_backoff = 1;
-                        if self.tx.re_tx.is_empty() {
-                            self.timers.re_tx = None;
-                        } else {
-                            self.set_timer_re_tx(self.timings.rto);
-                        }
-
-                        self.trigger_event(
-                            |until| {
-                                if let WaitUntil::Acknowledged { seqn } = until {
-                                    seqn.lte(seg.ackn)
-                                } else {
-                                    false
-                                }
-                            },
-                            Ok(()),
-                        );
-                    }
-
-                    if let ConnectionState::Established {
-                        rx_state,
-                        tx_state,
-                        close_called,
-                        close_active,
-                    } = self.connection_state
-                    {
-                        if tx_state == ChannelState::Fin && seg.ackn == self.tx.next {
-                            log::trace!("ACK for our FIN received");
-                            debug_assert!(self.tx.tx.is_empty());
-                            debug_assert!(self.tx.re_tx.is_empty());
-                            self.set_state(ConnectionState::Established {
-                                tx_state: ChannelState::Closed,
-                                rx_state,
-                                close_called,
-                                close_active,
-                            });
-                        }
-                    }
-
-                    // Store segment data
-                    if seg.seqn == self.rx.ackd {
-                        self.rx.write(seg);
-                        self.send_ack();
-                    } else if seg.seqn.lt(self.rx.ackd) {
-                        log::trace!("Past data, re-ack and discard");
-                        let seg = SegmentMeta {
-                            seqn: self.tx.next,
-                            ackn: self.rx.ackd,
-                            window: self.rx.curr_window(),
-                            flags: SegmentFlags::ACK,
-                            data: Vec::new(),
-                        };
-                        self.user_data.send(self.remote, seg);
-                        return;
-                    } else {
-                        log::trace!("out-of-order {:?} != {:?}", seg.seqn, self.rx.ackd);
-                        // TODO: cache out-of-order data for later
-                        return;
-                    }
+                    self.congestation_window = self
+                        .congestation_window
+                        .saturating_add(acked.min(u16::MAX as u32) as u16);
                 }
 
-                if matches!(
-                    self.connection_state,
-                    ConnectionState::Closed | ConnectionState::Listen | ConnectionState::SynSent
-                ) {
-                    return;
+                self.clear_re_tx_range(seg.ackn);
+                self.tx.unack = seg.ackn;
+                self.re_tx_elapsed = Duration::ZERO;
+                if self.tx.re_tx.is_empty() {
+                    self.timers.re_tx = None;
+                } else {
+                    self.set_timer_re_tx(self.timings.rto);
                 }
-
-                if flags.contains(SegmentFlags::FIN) {
-                    log::trace!("Got FIN packet");
-
-                    if self.connection_state == ConnectionState::TimeWait {
-                        if is_non_ordered_ack {
-                            log::trace!("Got FIN packet");
-                            self.trigger_event(|_| true, Err(Error::ConnectionClosing));
-                            self.timers.clear();
-                            self.set_timer_timewait(MAX_SEGMENT_LIFETIME * 2);
-                        }
-                    } else {
-                        // Retry all recvs, which will not return ConnectionClosing after the buffer is empty
-                        self.trigger_event(|until| matches!(until, WaitUntil::Recv { .. }), Ok(()));
-                    }
-
-                    match self.connection_state {
-                        ConnectionState::SynReceived => {
-                            self.set_state(ConnectionState::Established {
-                                tx_state: ChannelState::Open,
-                                rx_state: ChannelState::Fin,
-                                close_called: false,
-                                close_active: false,
-                            });
-                        }
-                        ConnectionState::Established {
-                            tx_state,
-                            rx_state,
-                            close_called,
-                            close_active,
-                        } => {
-                            self.set_state(ConnectionState::Established {
-                                tx_state,
-                                rx_state: match rx_state {
-                                    ChannelState::Open => ChannelState::Fin,
-                                    ChannelState::Fin | ChannelState::Closed => {
-                                        log::warn!("Duplicate FIN received");
-                                        ChannelState::Fin
-                                    }
-                                },
-                                close_called,
-                                close_active,
-                            });
-                        }
-                        _ => {}
-                    }
+            } else if self.tx.re_tx.is_empty() {
+                // Peer is alive and responding, e.g. to a zero window probe
+                self.re_tx_elapsed = Duration::ZERO;
+            } else if seg.seq_size() == 0 && seg.window == self.peer_window {
+                // Duplicate ACK: the peer is receiving segments, but one before them is missing.
+                // RFC 5681 section 3.2
+                self.dup_ack_count = self.dup_ack_count.saturating_add(1);
+                if self.dup_ack_count == 3 {
+                    log::trace!("Three duplicate ACKs, fast retransmit");
+                    let in_flight = self.tx.next.raw().wrapping_sub(self.tx.unack.raw());
+                    self.congestation_window = (in_flight / 2)
+                        .max(2 * MAX_SEGMENT_SIZE as u32)
+                        .min(u16::MAX as u32) as u16;
+                    self.retransmit_head();
                 }
             }
+
+            self.peer_window = seg.window;
+            self.tx.window = seg.window.min(self.congestation_window);
+
+            if let ConnectionState::Established {
+                rx_state,
+                tx_state,
+                close_called,
+                close_active,
+            } = self.connection_state
+            {
+                if tx_state == ChannelState::Fin && self.tx.fin_sent && seg.ackn == self.tx.next {
+                    log::trace!("ACK for our FIN received");
+                    debug_assert!(self.tx.tx.is_empty());
+                    debug_assert!(self.tx.re_tx.is_empty());
+                    self.set_state(ConnectionState::Established {
+                        tx_state: ChannelState::Closed,
+                        rx_state,
+                        close_called,
+                        close_active,
+                    });
+                }
+            }
+        }
+
+        // The ACK may have completed closing the connection
+        if !matches!(self.connection_state, ConnectionState::Established { .. }) {
+            return;
+        }
+
+        // Segment data and FIN
+        if seg.seq_size() != 0 {
+            let fin_before = self.rx.fin_received();
+            let has_data = !seg.data.is_empty();
+            let outcome = self.rx.on_segment(seg);
+
+            if has_data && outcome != RxOutcome::Duplicate && self.connection_state.close_called() {
+                // Nobody will read this (RFC 2525 section 2.17)
+                log::debug!("Data received after close, resetting the connection");
+                self.send_rst();
+                self.clear();
+                return;
+            }
+
+            match outcome {
+                RxOutcome::Delivered => {
+                    if self.rx.available_bytes() > 0 || self.rx.fin_received() {
+                        self.trigger_event(|w| w == WaitUntil::Recv, Ok(()));
+                    }
+                }
+                RxOutcome::OutOfOrder | RxOutcome::Duplicate => {
+                    // Tell the peer what we are still missing
+                    self.send_bare_ack();
+                }
+            }
+
+            if !fin_before && self.rx.fin_received() {
+                log::trace!("Got FIN packet");
+                if let ConnectionState::Established {
+                    tx_state,
+                    close_called,
+                    close_active,
+                    ..
+                } = self.connection_state
+                {
+                    self.set_state(ConnectionState::Established {
+                        tx_state,
+                        // After close, there's no user to read the FIN
+                        rx_state: if close_called {
+                            ChannelState::Closed
+                        } else {
+                            ChannelState::Fin
+                        },
+                        close_called,
+                        close_active,
+                    });
+                }
+            }
+        }
+
+        // ACK received data, and send any data the window now allows
+        match self.connection_state {
+            ConnectionState::Established { .. } => self.send_ack(),
+            // The peer's FIN completed an active close: it still needs an ACK
+            ConnectionState::TimeWait => self.send_bare_ack(),
+            _ => {}
         }
     }
 }

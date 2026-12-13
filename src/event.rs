@@ -23,16 +23,8 @@ impl Cookie {
 pub(crate) enum WaitUntil {
     /// Wait until connection has been established
     Established,
-    /// No data in tx buffer and no queued tx calls
-    TxQueueEmpty,
-    /// Tx side of buffer is closed (FIN ACK'd)
-    TxClosed,
-    /// Rx side of buffer is closed (FIN ACK'd)
-    RxClosed,
-    /// Tboth tx and rx sides of buffer is closed (FINs ACK'd)
-    BothClosed,
-    /// Wait until a receive buffer has enough data
-    Recv { count: u32 },
+    /// Wait until the receive buffer has any data, or FIN has been received
+    Recv,
     /// Wait until a segment is sent and acknowledged
     Acknowledged { seqn: SeqN },
 }

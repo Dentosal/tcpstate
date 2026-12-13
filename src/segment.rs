@@ -112,8 +112,9 @@ impl SeqN {
         }
     }
 
+    /// Strictly less than, in wrapping sequence number order
     pub fn lt(self, other: Self) -> bool {
-        self.in_range_inclusive(other.wrapping_sub(u32::MAX / 2), other)
+        self != other && self.in_range_inclusive(other.wrapping_sub(u32::MAX / 2), other)
     }
 
     pub fn lte(self, other: Self) -> bool {

@@ -1,6 +1,14 @@
 use core::time::Duration;
 
+pub(crate) const MIN_RTO: Duration = Duration::from_secs(1);
 pub(crate) const MAX_RTO: Duration = Duration::from_secs(120);
+/// Retransmission is abandoned, and the connection reset, if no progress
+/// has been made for this long. Retransmit intervals back off exponentially
+/// until then.
+pub const RETRANSMIT_GIVE_UP: Duration = Duration::from_secs(60);
+/// After `close`, how long to wait for the peer's FIN once ours has been ACK'd
+/// (FIN-WAIT-2), like Linux `tcp_fin_timeout`.
+pub const FIN_WAIT_2_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) const NAGLE_DELAY_DEFAULT: Duration = Duration::from_millis(200);
 
 // TODO: move these constants to a config parameter?
